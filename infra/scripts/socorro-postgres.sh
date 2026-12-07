@@ -28,13 +28,13 @@
 #                         cada volta reinicia a recuperação e ela nunca acaba.
 #   4. O LOG              é o único lugar que diz o PROGRESSO: "redo in
 #                         progress", "redo done", "database system is ready".
-#   5. ANDA OU NÃO        duas amostras do log com 20s de intervalo. Se o LSN
-#                         do redo avançou, é só esperar. Se não avançou, está
-#                         travado e aí sim é outra conversa.
+#   5. ANDA OU NÃO        conta quantas vezes o redo COMEÇOU. Uma vez = está
+#                         relendo. Mais de uma = recomeça a cada falha, que é o
+#                         que acontece com disco cheio. Mais erro de escrita no
+#                         log = é espaço, não lentidão.
 #
 # USO
 #   bash socorro-postgres.sh          # diagnóstico (só leitura)
-#   ESPERA=60 bash socorro-postgres.sh  # intervalo maior entre as amostras
 #
 # Roda no HOST Proxmox (tyr), como root.
 # ==============================================================================
@@ -43,7 +43,6 @@ set -uo pipefail
 CT_DB=${CT_DB:-102}
 PG=${PG:-shared-postgres}
 INFRA=${INFRA:-/opt/norty-shared-infra}
-ESPERA=${ESPERA:-20}
 
 C_OK=$'\033[32m'; C_AV=$'\033[33m'; C_ER=$'\033[31m'; C_AZ=$'\033[34m'; C_0=$'\033[0m'
 log()   { printf '\n%s======>%s %s\n' "$C_AZ" "$C_0" "$*"; }
@@ -97,32 +96,40 @@ no_ct "docker logs --tail 40 $PG 2>&1" | grep -iE "recovery|redo|checkpoint|star
   | tail -18 | sed 's/^/    /'
 
 # ----------------------------------------------------------- 5. anda ou não?
-log "a recuperação está ANDANDO? (duas amostras, ${ESPERA}s de intervalo)"
-pega_redo() { no_ct "docker logs --tail 200 $PG 2>&1" | grep -iE "redo in progress|redo starts at|recovering|recovery of|consistent recovery state" | tail -1; }
-pronto_ja() { no_ct "docker exec $PG pg_isready -U postgres" 2>&1 | tr -d '\r'; }
+# A PRIMEIRA VERSÃO DISTO DEU VEREDITO ERRADO EM PRODUÇÃO, e vale registrar
+# como: ela pegava a última linha de `redo` em duas amostras e, se as duas
+# fossem diferentes, concluía "andou". Na máquina real a segunda amostra veio
+# VAZIA — a linha de redo tinha saído da janela de 200 linhas, empurrada pela
+# enxurrada de `FATAL: the database system is in recovery mode` dos outros
+# sistemas tentando conectar. Diferente de vazio não é progresso, e o script
+# disse "está trabalhando, espere" quando o disco estava 100% cheio e a
+# recuperação nunca ia terminar. Esperar era a pior coisa a fazer.
+#
+# Agora se CONTA quantas vezes o redo COMEÇOU, no log inteiro. Uma vez = está
+# relendo. Mais de uma = recomeça a cada falha, que é o que acontece quando não
+# há espaço pra escrever. Contagem não sai da janela.
+log "a recuperação está progredindo ou recomeçando?"
+INICIOS=$(no_ct "docker logs $PG 2>&1 | grep -c 'redo starts at'" | tr -d '[:space:]')
+SEM_ESPACO=$(no_ct "docker logs $PG 2>&1 | grep -ciE 'no space left|could not write|could not extend'" | tr -d '[:space:]')
+PRONTO=$(no_ct "docker exec $PG pg_isready -U postgres" | tr -d '\r')
+printf '    "redo starts at" no log: %s vez(es)\n' "${INICIOS:-?}"
+printf '    erro de escrita/espaço no log: %s linha(s)\n' "${SEM_ESPACO:-?}"
+printf '    aceita conexão? %s\n' "${PRONTO:-?}"
 
-A1=$(pega_redo); P1=$(pronto_ja)
-printf '    agora:  %s\n' "${A1:-(nenhuma linha de redo nas ultimas 200)}"
-printf '    aceita conexao? %s\n' "${P1:-?}"
-if [[ "$P1" == *"accepting connections"* ]]; then
-  ok "JÁ VOLTOU: o banco aceita conexão agora. Recarregue o sistema e confira."
+if [[ "$PRONTO" == *"accepting connections"* ]]; then
+  ok "VOLTOU: o banco aceita conexão. Recarregue o sistema e confira."
+elif [[ "${SEM_ESPACO:-0}" != "0" ]]; then
+  ruim "o Postgres não consegue ESCREVER. Isso é disco cheio, não lentidão."
+  aviso "esperar não resolve: a recuperação também escreve. Rode:"
+  aviso "    bash /root/disco-cheio-ct.sh"
+elif [[ "${INICIOS:-0}" -gt 1 ]]; then
+  ruim "a recuperação REcomeçou $INICIOS vezes — está em loop, não progredindo."
+  aviso "veja o espaço em disco do CT primeiro:  bash /root/disco-cheio-ct.sh"
 else
-  printf '    esperando %ss...\n' "$ESPERA"
-  sleep "$ESPERA"
-  A2=$(pega_redo); P2=$(pronto_ja)
-  printf '    depois:  %s\n' "${A2:-(nenhuma linha de redo)}"
-  printf '    aceita conexao? %s\n' "${P2:-?}"
-  if [[ "$P2" == *"accepting connections"* ]]; then
-    ok "VOLTOU durante a medição. Recarregue o sistema e confira."
-  elif [[ -n "${A1// /}" && "$A1" != "$A2" ]]; then
-    ok "a recuperação ANDOU nesses ${ESPERA}s — está trabalhando. Espere e rode de novo."
-    aviso "não reinicie: reiniciar agora joga fora o que já foi relido."
-  else
-    ruim "a recuperação NÃO avançou em ${ESPERA}s."
-    aviso "pode ser WAL grande (aí é só mais lento) ou travada. Rode de novo em 5 min:"
-    aviso "se continuar sem avançar e sem erro novo no log, me mande a saída inteira"
-    aviso "ANTES de reiniciar qualquer coisa."
-  fi
+  aviso "começou uma vez e ainda não terminou. Pode ser WAL grande (só lento)."
+  aviso "confira o disco de qualquer jeito:  bash /root/disco-cheio-ct.sh"
+  aviso "e rode este de novo em 5 min: se o número de reinícios do redo subir,"
+  aviso "é loop, não lentidão."
 fi
 
 cat <<'TXT'
